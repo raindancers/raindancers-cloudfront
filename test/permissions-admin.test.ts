@@ -122,7 +122,8 @@ describe('PermissionsAdmin', () => {
       .find((v: any) => 'JWKS_URI' in v);
     expect(env).toBeDefined();
     expect(env.JWKS_URI).toBe('https://admin.shop.example.com/.well-known/jwks.json');
-    expect(env.MANAGEMENT_ROLE_ARN).toBeDefined();
+    expect(env.MANAGEMENT_ROLE_ARNS).toBeDefined();
+    expect('MANAGEMENT_ROLE_ARN' in env).toBe(false);
     expect('SESSION_HMAC_SECRET_ARN' in env).toBe(false);
   });
 
@@ -256,6 +257,102 @@ describe('PermissionsAdmin', () => {
   test('requires issuer when audience or trustedSubject is set (it supplies the concrete condition host)', () => {
     expect(() => synthWithTokenProvider({ audience: 'https://admin.shop.example.com' }))
       .toThrow(/issuer is required/);
+  });
+
+  // --- one management role per management permission ------------------------
+  // Before, one role trusted any token with the right audience, so any signed-in
+  // caller could take their own token to STS and write the authority tables
+  // directly, skipping the Lambda's checks. Each role now trusts only a token
+  // tagged with its permission, and reaches only what its operations need.
+  function mgmtRoles(t: Template): any[] {
+    return Object.values(t.findResources('AWS::IAM::Role')).filter((r: any) =>
+      JSON.stringify(r.Properties.AssumeRolePolicyDocument).includes('sts:AssumeRoleWithWebIdentity'));
+  }
+  function trustTag(role: any): string | undefined {
+    const eq = role.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals;
+    return Object.keys(eq).find((k) => k.startsWith('aws:RequestTag/'))?.slice('aws:RequestTag/'.length);
+  }
+  function policyOf(t: Template, role: any): any[] {
+    const roleId = Object.entries(t.findResources('AWS::IAM::Role')).find(([, r]) => r === role)![0];
+    return Object.values(t.findResources('AWS::IAM::Policy'))
+      .filter((p: any) => JSON.stringify(p.Properties.Roles).includes(roleId))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
+  }
+  const roleTableRef = (s: any) => JSON.stringify(s.Resource).includes('RoleTable');
+  const assignmentTableRef = (s: any) => JSON.stringify(s.Resource).includes('AssignmentTable');
+  const actionsOf = (s: any) => ([] as string[]).concat(s.Action);
+
+  test('makes one management role per distinct management permission', () => {
+    expect(mgmtRoles(synth().template)).toHaveLength(6);
+    // Six ops gated by one permission -> one role.
+    expect(mgmtRoles(synthWithTokenProvider({ issuer: 'https://admin.shop.example.com' }))).toHaveLength(1);
+  });
+
+  test('each role trusts only a token tagged with its permission, with the audience, and allows TagSession', () => {
+    const roles = mgmtRoles(synth().template);
+    expect(roles.map(trustTag).sort()).toEqual([
+      'mgmt.assign.create', 'mgmt.assign.delete', 'mgmt.assign.list',
+      'mgmt.role.create', 'mgmt.role.delete', 'mgmt.role.list',
+    ]);
+    for (const role of roles) {
+      const statement = role.Properties.AssumeRolePolicyDocument.Statement[0];
+      const eq = statement.Condition.StringEquals;
+      expect(eq[`aws:RequestTag/${trustTag(role)}`]).toBe('1');
+      expect(eq['admin.shop.example.com:aud']).toBe('https://admin.shop.example.com');
+      // STS refuses a tagged token unless the trust allows sts:TagSession.
+      expect([].concat(statement.Action)).toEqual(
+        expect.arrayContaining(['sts:AssumeRoleWithWebIdentity', 'sts:TagSession']));
+    }
+  });
+
+  test('the assignment-writing role cannot write roles, only audit rows in the role table', () => {
+    const t = synth().template;
+    const role = mgmtRoles(t).find((r) => trustTag(r) === 'mgmt.assign.create');
+    const statements = policyOf(t, role);
+    const roleTableWrites = statements.filter((s) => roleTableRef(s));
+    expect(roleTableWrites).toHaveLength(1);
+    expect(actionsOf(roleTableWrites[0])).toEqual(['dynamodb:PutItem']);
+    expect(roleTableWrites[0].Condition).toEqual({
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['AUDIT#*'] },
+    });
+    const assignmentWrites = statements.filter((s) => assignmentTableRef(s));
+    expect(assignmentWrites.flatMap(actionsOf)).toEqual(['dynamodb:PutItem']);
+  });
+
+  test('the role-creating role writes only ROLE# and AUDIT# rows, and nothing in the assignment table', () => {
+    const t = synth().template;
+    const role = mgmtRoles(t).find((r) => trustTag(r) === 'mgmt.role.create');
+    const statements = policyOf(t, role);
+    expect(statements.filter((s) => assignmentTableRef(s))).toEqual([]);
+    const prefixes = statements.filter((s) => roleTableRef(s))
+      .map((s) => s.Condition['ForAllValues:StringLike']['dynamodb:LeadingKeys'][0]).sort();
+    expect(prefixes).toEqual(['AUDIT#*', 'ROLE#*']);
+  });
+
+  test('list roles only read: a Scan, plus audit rows', () => {
+    const t = synth().template;
+    for (const [perm, onTable] of [['mgmt.role.list', roleTableRef], ['mgmt.assign.list', assignmentTableRef]] as const) {
+      const statements = policyOf(t, mgmtRoles(t).find((r) => trustTag(r) === perm));
+      const nonAudit = statements.filter((s) => !JSON.stringify(s.Condition ?? {}).includes('AUDIT#'));
+      expect(nonAudit.flatMap(actionsOf)).toEqual(['dynamodb:Scan']);
+      expect(nonAudit.every((s) => onTable(s))).toBe(true);
+    }
+  });
+
+  test('the delete-role role can check the role-in-use index', () => {
+    const t = synth().template;
+    const statements = policyOf(t, mgmtRoles(t).find((r) => trustTag(r) === 'mgmt.role.delete'));
+    expect(statements.some((s) => actionsOf(s).includes('dynamodb:Query')
+      && JSON.stringify(s.Resource).includes('/index/*'))).toBe(true);
+  });
+
+  test('the Lambda gets each permission\'s role ARN', () => {
+    const t = synth().template;
+    const env = Object.values(t.findResources('AWS::Lambda::Function'))
+      .map((f: any) => f.Properties.Environment?.Variables ?? {})
+      .find((v: any) => 'JWKS_URI' in v);
+    const arns = JSON.stringify(env.MANAGEMENT_ROLE_ARNS);
+    for (const perm of ['mgmt.role.create', 'mgmt.assign.list']) expect(arns).toContain(perm);
   });
 
   test('the management role Description is within IAM\'s allowed charset (no deploy-time 400)', () => {

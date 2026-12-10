@@ -84,6 +84,15 @@ class FakeDdb:
         return self.tables.setdefault(name, FakeTable())
 
 
+MGMT_BY_OP = {
+    'createRole': 'mgmt.role.create', 'deleteRole': 'mgmt.role.delete',
+    'listRoles': 'mgmt.role.list', 'createAssignment': 'mgmt.assign.create',
+    'deleteAssignment': 'mgmt.assign.delete', 'listAssignments': 'mgmt.assign.list',
+}
+# Every management permission: the default a test caller holds.
+MGMT = sorted(MGMT_BY_OP.values())
+
+
 def _event(method, resource, body=None, sub='admin', ui_permissions=None, bad_token=False):
     """Build an API event. The cookie value is a JSON blob the stubbed
     verify_web_identity decodes into claims (real RS256/JWKS verification is
@@ -95,7 +104,8 @@ def _event(method, resource, body=None, sub='admin', ui_permissions=None, bad_to
     if bad_token:
         cookie = '__Host-web_identity=invalid'
     else:
-        claims = {'sub': sub, 'ui_permissions': ui_permissions or [],
+        held = MGMT if ui_permissions is None else ui_permissions
+        claims = {'sub': sub, 'ui_permissions': held,
                   'exp': int(time.time()) + 3600}
         cookie = '__Host-web_identity=' + json.dumps(claims)
     return {
@@ -126,19 +136,21 @@ class PermissionsAdminTests(unittest.TestCase):
         # Stub the token->role exchange: hand back the in-memory DynamoDB as the
         # per-request assumed resource. (A failed exchange -> 403 is the real
         # authority gate; stubbing it to succeed lets us test the ops behind it.)
-        index.assume_management_role = lambda token, actor: self.ddb
+        self.assumed = []
+
+        def fake_assume(token, actor, permission):
+            self.assumed.append(permission)
+            return self.ddb
+        index.assume_management_role = fake_assume
 
         os.environ.update({
             'ROLE_TABLE': 'roles', 'ASSIGNMENT_TABLE': 'assignments',
             'ASSIGNMENT_ROLE_INDEX': 'roleId-index',
             'SESSION_COOKIE_NAME': '__Host-web_identity',
             'JWKS_URI': 'https://example.test/.well-known/jwks.json',
-            'MANAGEMENT_ROLE_ARN': 'arn:aws:iam::123456789012:role/mgmt',
-            'MANAGEMENT_PERMISSIONS': json.dumps({
-                'createRole': 'mgmt.role.create', 'deleteRole': 'mgmt.role.delete',
-                'listRoles': 'mgmt.role.list', 'createAssignment': 'mgmt.assign.create',
-                'deleteAssignment': 'mgmt.assign.delete', 'listAssignments': 'mgmt.assign.list',
-            }),
+            'MANAGEMENT_ROLE_ARNS': json.dumps(
+                {p: f'arn:aws:iam::123456789012:role/{p}' for p in MGMT}),
+            'MANAGEMENT_PERMISSIONS': json.dumps(MGMT_BY_OP),
             'PREDEFINED_ROLES': json.dumps([
                 {'id': 'editor', 'name': 'Editor', 'permissionIds': ['content.write']},
             ]),
@@ -163,29 +175,53 @@ class PermissionsAdminTests(unittest.TestCase):
         # The authority gate under #195: if the caller cannot assume the estate
         # management role, the request is denied 403 before any op runs — this
         # replaced the old per-request permission-set 403 gate.
-        def boom(token, actor):
-            raise RuntimeError('AccessDenied: not entitled to assume estate role')
+        def boom(token, actor, permission):
+            raise RuntimeError('AccessDenied: token not tagged with the permission')
         index.assume_management_role = boom
         resp = index.handler(_event('POST', 'roles', body={'id': 'r1'}), None)
         self.assertEqual(resp['statusCode'], 403)
         self.assertEqual(json.loads(resp['body'])['error'], 'role_assumption_failed')
 
-    def test_no_handler_permission_gate_for_authorized_caller(self):
-        # #195: the handler no longer denies on a management-permission set
-        # check. A caller who successfully assumes the role (stubbed) reaches the
-        # op regardless of their ui_permissions claim — authZ was the role policy.
-        # A create with no permissionIds (nothing to escalate) succeeds.
-        ev = _event('POST', 'roles', body={'id': 'r1', 'name': 'R1', 'scopeId': 's1'},
-                    ui_permissions=[])
-        resp = index.handler(ev, None)
-        self.assertEqual(resp['statusCode'], 201)
+    def test_caller_without_the_management_permission_is_denied_before_any_role(self):
+        # A signed-in caller who lacks the op's management permission gets 403,
+        # and no role is assumed. Before, any valid token reached every op.
+        for (method, resource), (op_name, _fn) in index._OPS.items():
+            others = [p for p in MGMT if p != MGMT_BY_OP[op_name]]
+            ev = _event(method, resource, body={'id': 'r1', 'name': 'R1', 'scopeId': 's1',
+                                                 'principal': 'bob', 'roleId': 'r1'},
+                        ui_permissions=others)
+            resp = index.handler(ev, None)
+            self.assertEqual(resp['statusCode'], 403, op_name)
+            self.assertEqual(json.loads(resp['body'])['error'], 'permission_denied', op_name)
+        self.assertEqual(self.assumed, [])
+
+    def test_each_op_assumes_the_role_of_its_own_permission(self):
+        for (method, resource), (op_name, _fn) in index._OPS.items():
+            self.assumed.clear()
+            ev = _event(method, resource, body={'id': 'r9', 'name': 'R9', 'scopeId': 's1',
+                                                 'principal': 'bob', 'roleId': 'r9'},
+                        ui_permissions=[MGMT_BY_OP[op_name]])
+            index.handler(ev, None)
+            self.assertEqual(self.assumed, [MGMT_BY_OP[op_name]], op_name)
+
+    def test_unknown_permission_role_fails_closed(self):
+        # No role ARN for the permission -> the real assume raises -> 403.
+        index.assume_management_role = self._orig_assume
+        os.environ['MANAGEMENT_ROLE_ARNS'] = json.dumps({})
+        resp = index.handler(_event('GET', 'roles'), None)
+        self.assertEqual(resp['statusCode'], 403)
+        self.assertEqual(json.loads(resp['body'])['error'], 'role_assumption_failed')
+
+    def test_reflect_assumes_no_role(self):
+        index.handler(_event('GET', 'reflect', ui_permissions=[]), None)
+        self.assertEqual(self.assumed, [])
 
     def test_no_escalation_denied(self):
         # A caller may not place into a role a permission they do not hold
         # (server-side invariant; held = token ui_permissions). => 403.
         ev = _event('POST', 'roles',
                     body={'id': 'r1', 'name': 'R1', 'scopeId': 's1', 'permissionIds': ['content.write']},
-                    ui_permissions=[])
+                    ui_permissions=MGMT)
         resp = index.handler(ev, None)
         self.assertEqual(resp['statusCode'], 403)
         self.assertEqual(json.loads(resp['body'])['error'], 'no_escalation')
@@ -195,7 +231,7 @@ class PermissionsAdminTests(unittest.TestCase):
         # who holds it.
         ev = _event('POST', 'roles',
                     body={'id': 'r1', 'name': 'R1', 'scopeId': 's1', 'permissionIds': ['danger.superuser']},
-                    ui_permissions=['danger.superuser'])
+                    ui_permissions=MGMT + ['danger.superuser'])
         resp = index.handler(ev, None)
         self.assertEqual(resp['statusCode'], 403)
         self.assertEqual(json.loads(resp['body'])['error'], 'rights_act_lockout')
@@ -204,7 +240,7 @@ class PermissionsAdminTests(unittest.TestCase):
         # Shadowing a predefined name on create => denied.
         ev = _event('POST', 'roles',
                     body={'id': 'x', 'name': 'Editor', 'scopeId': 's1', 'permissionIds': []},
-                    ui_permissions=['content.write'])
+                    ui_permissions=MGMT + ['content.write'])
         self.assertEqual(index.handler(ev, None)['statusCode'], 403)
         # Deleting a predefined id => denied.
         ev2 = _event('DELETE', 'roles', body={'id': 'editor'})
@@ -215,7 +251,7 @@ class PermissionsAdminTests(unittest.TestCase):
         # and the stored item carries no bit/mask.
         ev = _event('POST', 'roles',
                     body={'id': 'r1', 'name': 'R1', 'scopeId': 's1', 'permissionIds': ['content.write']},
-                    sub='alice', ui_permissions=['content.write'])
+                    sub='alice', ui_permissions=MGMT + ['content.write'])
         resp = index.handler(ev, None)
         self.assertEqual(resp['statusCode'], 201)
         body = json.loads(resp['body'])
@@ -234,7 +270,7 @@ class PermissionsAdminTests(unittest.TestCase):
         # Create r1, assign it, then delete => archived, item retained.
         self.assertEqual(index.handler(_event('POST', 'roles',
             body={'id': 'r1', 'name': 'R1', 'scopeId': 's1', 'permissionIds': ['content.write']},
-            ui_permissions=['content.write']), None)['statusCode'], 201)
+            ui_permissions=MGMT + ['content.write']), None)['statusCode'], 201)
         self.assertEqual(index.handler(_event('POST', 'assignments',
             body={'principal': 'bob', 'roleId': 'r1', 'scopeId': 's1'}), None)['statusCode'], 201)
         resp = index.handler(_event('DELETE', 'roles', body={'id': 'r1'}), None)
@@ -246,7 +282,7 @@ class PermissionsAdminTests(unittest.TestCase):
         # A role with no assignment is hard-deleted (no bit to retire anymore).
         index.handler(_event('POST', 'roles',
             body={'id': 'r1', 'name': 'R1', 'scopeId': 's1', 'permissionIds': ['content.write']},
-            ui_permissions=['content.write']), None)
+            ui_permissions=MGMT + ['content.write']), None)
         resp = index.handler(_event('DELETE', 'roles', body={'id': 'r1'}), None)
         self.assertEqual(json.loads(resp['body'])['status'], 'deleted')
         self.assertEqual(

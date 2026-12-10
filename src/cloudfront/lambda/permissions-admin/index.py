@@ -1,21 +1,23 @@
 """Regional management Lambda for the PermissionsAdmin construct.
 
-Under the #195 token model the ESTATE MANAGEMENT ROLE's own IAM policy is the
-authority gate, NOT this handler. Authority is resolved once at login and baked
-into the caller's `web_identity` token; a caller who lacks the estate authority
-cannot assume the management role (or the role's policy refuses the DynamoDB
-call), so the handler makes NO per-request authZ decision from the token claims.
+Authority is resolved once at login and baked into the caller's `web_identity`
+token (#195): `ui_permissions` lists the caller's permissions, and the AWS tags
+claim carries each as a session tag (`<permission>` = "1"). Each management
+operation needs one management permission (MANAGEMENT_PERMISSIONS), and is
+checked twice, so a caller who takes their token to STS directly gains nothing.
 
 Every request runs:
 
   1. authN  — RS256-verify the caller's `web_identity` token against the
               published JWKS. HMAC is the CloudFront edge's concern and is never
               used here (two-token model).
-  2. assume — exchange the token for the estate management role via
-              sts:AssumeRoleWithWebIdentity. This IS the gate: a caller without
-              the estate authority fails here (403 role_assumption_failed), and
-              the role's scoped credentials fence every table call.
-  3. invariants (server-side, enforced by the handler because AWS cannot):
+  2. check  — the operation's management permission must be in the token's
+              `ui_permissions`, or 403 permission_denied.
+  3. assume — exchange the token for THAT permission's management role via
+              sts:AssumeRoleWithWebIdentity. The role trusts only a token tagged
+              with the permission (403 role_assumption_failed otherwise), and
+              reaches only the tables its operations need.
+  4. invariants (server-side, enforced by the handler because AWS cannot):
        - no-escalation: a permission placed into a role must be held by the
          caller;
        - rights-act lockout: any locked-out permission in a role body is denied
@@ -23,13 +25,11 @@ Every request runs:
        - immutable predefined: edit/rename/delete/shadow of a predefined role is
          denied;
        - archive-not-delete: deleting an in-use role archives it.
-  4. mutation — written only through the assumed-role credentials.
-  5. audit    — every mutation and every denial is stamped with the acting
+  5. mutation — written only through the assumed-role credentials.
+  6. audit    — every mutation and every denial is stamped with the acting
                 principal.
 
-Roles are plain sets of permission ids — no bit allocation, no 16-bit cap. The
-caller's `ui_permissions` token claim drives ONLY the SPA reflection endpoint
-(so the UI can hide actions); the handler makes no authZ decision from it.
+Roles are plain sets of permission ids — no bit allocation, no 16-bit cap.
 
 Config comes from env vars (this is a regional Lambda, not Lambda@Edge). boto3
 is imported lazily so unit tests can patch the DynamoDB layer without AWS.
@@ -80,16 +80,19 @@ def _sts():
     return _STS
 
 
-def assume_management_role(web_identity_token, actor):
-    """Exchange the caller's RS256 `web_identity` token for the estate management
-    role via sts:AssumeRoleWithWebIdentity, and return a DynamoDB resource bound
-    to those scoped credentials. The Lambda holds no table grants of its own; all
-    store access flows through this assumed role (R16, two-token model).
+def assume_management_role(web_identity_token, actor, permission):
+    """Exchange the caller's RS256 `web_identity` token for the management role
+    of `permission` via sts:AssumeRoleWithWebIdentity, and return a DynamoDB
+    resource bound to those scoped credentials. The Lambda holds no table grants
+    of its own; all store access flows through this assumed role (R16).
 
-    The role ARN is injected as MANAGEMENT_ROLE_ARN. The authority tables are
-    estate-level (no brand LeadingKeys), so no session tag is needed — the role's
-    own permission policy scopes it to exactly the three authority tables."""
-    role_arn = _cfg('MANAGEMENT_ROLE_ARN')
+    The role ARNs are injected as MANAGEMENT_ROLE_ARNS (permission -> ARN). Each
+    role's trust requires the token to carry `permission` as a session tag, and
+    each role reaches only the tables its operations need, so STS refuses a
+    caller who lacks the permission even when they call it directly."""
+    role_arn = _json_env('MANAGEMENT_ROLE_ARNS', {}).get(permission)
+    if not role_arn:
+        raise RuntimeError(f'no management role for permission {permission!r}')
     import boto3
     creds = _sts().assume_role_with_web_identity(
         RoleArn=role_arn,
@@ -368,15 +371,16 @@ def reflect_permissions(actor, held, body):
     return _response(200, {'permissions': sorted(held), 'operations': allowed})
 
 
-# op key -> handler. No per-request authZ gate under #195: the estate role's
-# IAM policy is the authority gate. reflect is handled before this map.
+# (method, resource) -> (management op name, handler). The op name keys
+# MANAGEMENT_PERMISSIONS, which names the permission the op needs. reflect is
+# handled before this map.
 _OPS = {
-    ('POST', 'roles'): create_role,
-    ('DELETE', 'roles'): delete_role,
-    ('GET', 'roles'): list_roles,
-    ('POST', 'assignments'): create_assignment,
-    ('DELETE', 'assignments'): delete_assignment,
-    ('GET', 'assignments'): list_assignments,
+    ('POST', 'roles'): ('createRole', create_role),
+    ('DELETE', 'roles'): ('deleteRole', delete_role),
+    ('GET', 'roles'): ('listRoles', list_roles),
+    ('POST', 'assignments'): ('createAssignment', create_assignment),
+    ('DELETE', 'assignments'): ('deleteAssignment', delete_assignment),
+    ('GET', 'assignments'): ('listAssignments', list_assignments),
 }
 
 
@@ -408,24 +412,10 @@ def handler(event, context):
     claims, web_identity_token = verified
 
     actor = claims.get('sub', '')
-    # The caller's authority is baked into the token at login (#195); the estate
-    # management role's IAM policy is the authority gate. The handler makes no
-    # per-request authZ decision from claims. `held` is the token's
-    # `ui_permissions` claim — used by the SPA reflection endpoint, and by the
-    # server-side no-escalation invariant (a caller may not place a permission
-    # into a role they do not themselves hold).
+    # The caller's authority is baked into the token at login (#195). `held` is
+    # the token's `ui_permissions` claim: the SPA reflection, the per-operation
+    # check below, and the no-escalation invariant all read it.
     held = ui_permissions(claims)
-
-    # Exchange the caller's token for the estate management role and bind every
-    # table call in this request to those scoped credentials. This IS the
-    # authority gate: a caller lacking the estate authority cannot assume the
-    # role, and the role's policy refuses the DynamoDB call. The Lambda itself
-    # holds no table grants (two-token model); a failure here is fail-closed.
-    try:
-        _REQUEST_DDB.set(assume_management_role(web_identity_token, actor))
-    except Exception as exc:
-        logger.error(f'assume_management_role failed: {type(exc).__name__}')
-        return _response(403, {'error': 'role_assumption_failed'})
 
     try:
         body = json.loads(event.get('body') or '{}')
@@ -433,10 +423,28 @@ def handler(event, context):
         body = {}
 
     if resource == 'reflect' and method == 'GET':
+        # Reflection reads no table, so it needs no management role.
         return reflect_permissions(actor, held, body)
 
-    op = _OPS.get((method, resource))
-    if not op:
+    entry = _OPS.get((method, resource))
+    if not entry:
         return _response(404, {'error': 'unknown_operation'})
+    op_name, op = entry
+
+    # Two gates, both on the operation's management permission:
+    #  1. here: the token's ui_permissions must hold it;
+    #  2. at STS: the permission's role trusts only a token tagged with it, and
+    #     reaches only the tables the operation needs. This holds even when a
+    #     caller takes their token to STS directly, skipping this Lambda.
+    permission = _management_permissions().get(op_name)
+    if not permission or permission not in held:
+        logger.info(f'AUDIT {json.dumps({"action": op_name, "actor": actor, "outcome": "denied", "detail": "management permission not held"})}')
+        return _response(403, {'error': 'permission_denied'})
+
+    try:
+        _REQUEST_DDB.set(assume_management_role(web_identity_token, actor, permission))
+    except Exception as exc:
+        logger.error(f'assume_management_role failed: {type(exc).__name__}')
+        return _response(403, {'error': 'role_assumption_failed'})
 
     return op(actor, held, body)

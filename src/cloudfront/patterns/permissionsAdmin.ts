@@ -83,6 +83,85 @@ export interface ManagementPermissionMap {
   readonly listAssignments: string;
 }
 
+/** Every management operation, in the order the roles are made. */
+const MANAGEMENT_OPS: (keyof ManagementPermissionMap)[] = [
+  'createAssignment', 'deleteAssignment', 'listAssignments',
+  'createRole', 'deleteRole', 'listRoles',
+];
+
+/** The session tag value that marks a held permission (presence form). */
+const MANAGEMENT_TAG_PRESENT = '1';
+
+/**
+ * The store access a management role needs for its operations, and no more.
+ * Every role may also write audit rows (pk `AUDIT#...`) in the role table.
+ */
+function managementStatements(
+  ops: (keyof ManagementPermissionMap)[],
+  roleTable: dynamodb.ITable,
+  assignmentTable: dynamodb.ITable,
+): core.aws_iam.PolicyStatement[] {
+  const leadingKeys = (prefix: string) => ({
+    'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [`${prefix}*`] },
+  });
+  const statements: core.aws_iam.PolicyStatement[] = [
+    new core.aws_iam.PolicyStatement({
+      actions: ['dynamodb:PutItem'],
+      resources: [roleTable.tableArn],
+      conditions: leadingKeys('AUDIT#'),
+    }),
+  ];
+  const roleWrites = new Set<string>();
+  const assignmentWrites = new Set<string>();
+  for (const op of ops) {
+    switch (op) {
+      case 'createRole':
+        roleWrites.add('dynamodb:PutItem');
+        break;
+      case 'deleteRole':
+        ['dynamodb:GetItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem'].forEach((a) => roleWrites.add(a));
+        // Archive-not-delete: is any assignment still using the role?
+        statements.push(new core.aws_iam.PolicyStatement({
+          actions: ['dynamodb:Query'],
+          resources: [`${assignmentTable.tableArn}/index/*`],
+        }));
+        break;
+      case 'listRoles':
+        statements.push(new core.aws_iam.PolicyStatement({
+          actions: ['dynamodb:Scan'],
+          resources: [roleTable.tableArn],
+        }));
+        break;
+      case 'createAssignment':
+        assignmentWrites.add('dynamodb:PutItem');
+        break;
+      case 'deleteAssignment':
+        assignmentWrites.add('dynamodb:DeleteItem');
+        break;
+      case 'listAssignments':
+        statements.push(new core.aws_iam.PolicyStatement({
+          actions: ['dynamodb:Scan'],
+          resources: [assignmentTable.tableArn],
+        }));
+        break;
+    }
+  }
+  if (roleWrites.size) {
+    statements.push(new core.aws_iam.PolicyStatement({
+      actions: [...roleWrites].sort(),
+      resources: [roleTable.tableArn],
+      conditions: leadingKeys('ROLE#'),
+    }));
+  }
+  if (assignmentWrites.size) {
+    statements.push(new core.aws_iam.PolicyStatement({
+      actions: [...assignmentWrites].sort(),
+      resources: [assignmentTable.tableArn],
+    }));
+  }
+  return statements;
+}
+
 /** How the management API authenticates the caller. */
 export interface CallerIdentityConfig {
   /**
@@ -241,9 +320,16 @@ export class PermissionsAdmin extends constructs.Construct {
   /** The regional management Lambda (sole enforcement point). */
   public readonly managementFunction: lambda.Function;
   /**
-   * The estate management role the Lambda assumes per request (via the caller's
-   * web_identity token). Holds the only grants on the three authority tables;
-   * the Lambda's own role has none.
+   * The management roles, keyed by management permission id. Per request the
+   * Lambda assumes the role for the operation's permission, with the caller's
+   * web_identity token. Each role's trust requires the token to carry that
+   * permission as a session tag (`<permission>` = "1"), and each role reaches
+   * only the tables its operations need. The Lambda's own role has no grants.
+   */
+  public readonly managementRoles: Record<string, core.aws_iam.Role>;
+  /**
+   * @deprecated Use {@link managementRoles}. The role for the
+   * `createAssignment` management permission, kept so existing consumers compile.
    */
   public readonly managementRole: core.aws_iam.Role;
   /** The regional HTTP API fronting the management Lambda. */
@@ -309,28 +395,49 @@ export class PermissionsAdmin extends constructs.Construct {
       }
       oidcCondition.StringEquals = conditions;
     }
-    const managementRole = new core.aws_iam.Role(this, 'ManagementRole', {
-      assumedBy: new core.aws_iam.WebIdentityPrincipal(
-        props.callerIdentity.webIdentityOidcProviderArn,
-        Object.keys(oidcCondition).length ? oidcCondition : undefined,
-      ),
-      description: `permissions-admin estate management role for ${props.domainName} -- assumed per request via the caller's web_identity token`,
-      maxSessionDuration: core.Duration.hours(1),
-    });
-    // Permission policy: the two authority tables + the role-in-use GSI.
-    managementRole.addToPolicy(new core.aws_iam.PolicyStatement({
-      effect: core.aws_iam.Effect.ALLOW,
-      actions: [
-        'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query',
-        'dynamodb:Scan', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem',
-      ],
-      resources: [
-        props.roleTable.tableArn,
-        props.assignmentTable.tableArn,
-        `${props.assignmentTable.tableArn}/index/*`,
-      ],
-    }));
-    this.managementRole = managementRole;
+    // ONE management role PER distinct management permission. Each role's trust
+    // requires the caller's token to carry that permission as a session tag
+    // (`<permission>` = "1", the presence form a scope resolver writes into the
+    // token's AWS tags claim), so a caller who takes their own token straight to
+    // STS still gets only the store access their permission allows. Before this,
+    // one role trusted any token with the right audience, so any signed-in caller
+    // could assume it and write the authority tables directly, skipping the
+    // Lambda. sts:TagSession is required whenever the token carries tags.
+    const roleArnByPermission: Record<string, string> = {};
+    const roles: Record<string, core.aws_iam.Role> = {};
+    const opsByPermission = new Map<string, (keyof ManagementPermissionMap)[]>();
+    for (const op of MANAGEMENT_OPS) {
+      const permission = props.managementPermissions[op];
+      if (!permission) {
+        throw new Error(`PermissionsAdmin: managementPermissions.${op} is required`);
+      }
+      opsByPermission.set(permission, [...(opsByPermission.get(permission) ?? []), op]);
+    }
+    let index = 0;
+    for (const [permission, ops] of opsByPermission) {
+      const trustConditions: Record<string, Record<string, string>> = {
+        StringEquals: {
+          ...(oidcCondition.StringEquals ?? {}),
+          [`aws:RequestTag/${permission}`]: MANAGEMENT_TAG_PRESENT,
+        },
+      };
+      const role = new core.aws_iam.Role(this, index === 0 ? 'ManagementRole' : `ManagementRole${index}`, {
+        assumedBy: new core.aws_iam.WebIdentityPrincipal(
+          props.callerIdentity.webIdentityOidcProviderArn,
+          trustConditions,
+        ).withSessionTags(),
+        description: `permissions-admin management role for ${props.domainName} (${ops.join(', ')}) -- assumed per request via the caller's web_identity token`,
+        maxSessionDuration: core.Duration.hours(1),
+      });
+      for (const statement of managementStatements(ops, props.roleTable, props.assignmentTable)) {
+        role.addToPolicy(statement);
+      }
+      roles[permission] = role;
+      roleArnByPermission[permission] = role.roleArn;
+      index += 1;
+    }
+    this.managementRoles = roles;
+    this.managementRole = roles[props.managementPermissions.createAssignment];
 
     // --- regional management Lambda (standard Lambda: env vars + full SDK) ----
     const fn = new lambda.Function(this, 'ManagementHandler', {
@@ -356,8 +463,9 @@ export class PermissionsAdmin extends constructs.Construct {
         TOKEN_ISSUER: props.callerIdentity.issuer ?? '',
         TOKEN_AUDIENCE: props.callerIdentity.audience ?? '',
         SESSION_COOKIE_NAME: sessionCookieName,
-        // Store access: assume this role per request (no standing grants).
-        MANAGEMENT_ROLE_ARN: managementRole.roleArn,
+        // Store access: per request, assume the role for the operation's
+        // management permission (no standing grants).
+        MANAGEMENT_ROLE_ARNS: core.Stack.of(this).toJsonString(roleArnByPermission),
         PATH_PREFIX: pathPrefix,
         CATALOGUE: JSON.stringify(props.catalogue.permissions),
         PREDEFINED_ROLES: JSON.stringify(props.predefinedRoles),
