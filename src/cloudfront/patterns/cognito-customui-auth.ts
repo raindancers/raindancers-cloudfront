@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as core from 'aws-cdk-lib';
@@ -181,6 +182,25 @@ export interface CognitoCustomUiAuthProps<TRole extends string = string> {
  * backend from {@link CognitoAuthInfrastructure}. Does NOT provision the user
  * pool — that is the backend construct's job.
  */
+/**
+ * Options for {@link CognitoCustomUiAuth.addBehavior} and
+ * {@link CognitoCustomUiAuth.protect}.
+ */
+export interface CustomUiAddBehaviorOptions<TRole extends string = string> extends AddBehaviorOptions<TRole> {
+  /**
+   * Your own code, run inside the library's viewer-request function on this
+   * behaviour once its checks pass. Use it when the behaviour needs both the
+   * auth check and your own request change, because CloudFront allows only one
+   * viewer-request function per behaviour.
+   *
+   * The source must define `function requestStep(request, event)` and return the
+   * request. Only used when the behaviour has extensions (for example
+   * REQUIRE_AUTH through protect()). Behaviours with the same extensions, config
+   * and step share one function.
+   */
+  readonly requestStep?: string;
+}
+
 export class CognitoCustomUiAuth<TRole extends string = string> extends constructs.Construct {
   public readonly distribution: cloudfront.Distribution;
 
@@ -482,12 +502,15 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
   public addBehavior(
     pathPattern: string,
     origin: cloudfront.IOrigin,
-    options: AddBehaviorOptions<TRole> = {},
+    options: CustomUiAddBehaviorOptions<TRole> = {},
   ): void {
+    if (options.requestStep !== undefined && (!options.extensions || options.extensions.length === 0)) {
+      throw new Error('requestStep needs extensions (for example REQUIRE_AUTH): without them the library adds no function to run it in');
+    }
     this.distribution.addBehavior(pathPattern, origin, {
       ...options.behaviorOptions,
       functionAssociations: this.mergeFunctionAssociations(
-        this.buildFunctionAssociations(options.extensions, options.extensionConfig),
+        this.buildFunctionAssociations(options.extensions, options.extensionConfig, options.requestStep),
         options.behaviorOptions?.functionAssociations,
       ),
     });
@@ -529,7 +552,7 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
   public protect(
     pathPattern: string,
     origin: cloudfront.IOrigin,
-    options: AddBehaviorOptions<TRole> = {},
+    options: CustomUiAddBehaviorOptions<TRole> = {},
   ): void {
     const extensions = options.extensions ? [...options.extensions] : [];
     if (!extensions.includes(Extension.REQUIRE_AUTH)) {
@@ -550,18 +573,20 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
   private buildFunctionAssociations(
     extensions?: Extension[],
     config?: ExtensionConfig<TRole>,
+    requestStep?: string,
   ): cloudfront.FunctionAssociation[] | undefined {
     if (!extensions || extensions.length === 0) {
       return undefined;
     }
-    return [{ function: this.composedAuthFunction(extensions, config), eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }];
+    return [{ function: this.composedAuthFunction(extensions, config, requestStep), eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }];
   }
 
   private composedAuthFunction(
     extensions: Extension[],
     config?: ExtensionConfig<TRole>,
+    requestStep?: string,
   ): cloudfront.Function {
-    const cacheKey = this.functionCacheKey(extensions, config);
+    const cacheKey = this.functionCacheKey(extensions, config, requestStep);
     let func = this.composedFunctions.get(cacheKey);
     if (!func) {
       const code = this.composer.compose(extensions, config, {
@@ -569,6 +594,7 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
         enableHeaderInjection: this.enableHeaderInjection,
         headerInjectionClaims: this.headerInjectionClaims,
         enableRefresh: this.enableRefresh,
+        requestStep: requestStep,
       });
       const functionId = `ComposedFn${extensions.map(e => e.replace('REQUIRE_', '')).join('')}${this.composedFunctions.size}`;
       const needsKvs = extensions.includes(Extension.REQUIRE_AUTH);
@@ -584,13 +610,16 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
     return func;
   }
 
-  private functionCacheKey(extensions: Extension[], config?: ExtensionConfig<TRole>): string {
+  private functionCacheKey(extensions: Extension[], config?: ExtensionConfig<TRole>, requestStep?: string): string {
     const parts = [extensions.slice().sort().join(',')];
     if (config?.requiredRoles) {
       parts.push(config.requiredRoles.slice().sort().join(','));
     }
     if (config?.roleMatchMode && config.roleMatchMode !== RoleMatchMode.OR) {
       parts.push(config.roleMatchMode);
+    }
+    if (requestStep !== undefined) {
+      parts.push(`step:${crypto.createHash('sha256').update(requestStep).digest('hex')}`);
     }
     return parts.join('|');
   }

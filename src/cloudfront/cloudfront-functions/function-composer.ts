@@ -22,7 +22,23 @@ export interface ComposerConfig {
    * relative redirect instead of an external IdP authorize URL.
    */
   readonly loginRedirectPath?: string;
+  /**
+   * Consumer code to run on every request that passes the checks, just before
+   * the request goes to the origin. CloudFront allows one viewer-request function
+   * per behaviour, so this is how a consumer adds its own request changes (such as
+   * forwarding the viewer's Host) to a behaviour the library protects.
+   *
+   * The source must define `function requestStep(request, event)` and return the
+   * request. It runs after the auth check and claim header injection, so a header
+   * it sets is not stripped by them. It does not run when a check answers with a
+   * redirect or an error. It is minified with the rest and counts toward the 10KB
+   * CloudFront Function limit.
+   */
+  readonly requestStep?: string;
 }
+
+/** The function name a {@link ComposerConfig.requestStep} source must define. */
+export const REQUEST_STEP_FUNCTION = 'requestStep';
 
 /**
  * Minify CloudFront Function source with terser.
@@ -49,7 +65,7 @@ export function minifyFunctionCode(source: string): string {
       passes: 2,
     },
     mangle: {
-      reserved: ['handler', 'event', 'kvsHandle'],
+      reserved: ['handler', 'event', 'kvsHandle', 'requestStep'],
     },
     format: {
       comments: false,
@@ -146,6 +162,14 @@ export class FunctionComposer {
       }
       parts.push(authModule);
       checks.push('auth');
+    }
+
+    // Consumer request step, called by the handler once every check has passed.
+    if (composerConfig?.requestStep !== undefined) {
+      if (!new RegExp(`function\\s+${REQUEST_STEP_FUNCTION}\\s*\\(`).test(composerConfig.requestStep)) {
+        throw new Error(`requestStep source must define function ${REQUEST_STEP_FUNCTION}(request, event)`);
+      }
+      parts.push(composerConfig.requestStep);
     }
 
     // Generate handler function
@@ -266,8 +290,11 @@ export class FunctionComposer {
       );
     }
 
+    lines.push('  // All checks passed');
+    if (composerConfig?.requestStep !== undefined) {
+      lines.push(`  event.request = ${REQUEST_STEP_FUNCTION}(event.request, event);`);
+    }
     lines.push(
-      '  // All checks passed',
       '  return event.request;',
       '}',
     );
