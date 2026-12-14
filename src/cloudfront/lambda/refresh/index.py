@@ -8,6 +8,7 @@ redirects back to the original URL with a fresh session cookie.
 If the refresh token is expired/revoked or unavailable, redirects to Entra login.
 """
 
+import http
 import json
 import urllib.parse
 import urllib.request
@@ -188,7 +189,7 @@ def build_login_redirect(config):
     )
 
 
-def lambda_handler(event, context):
+def _handle(event, context):
     """Handle refresh requests: GET /oauth2/refresh?return_to={url}."""
     # Support both Function URL and Lambda@Edge event formats
     if 'Records' in event:
@@ -405,3 +406,37 @@ def error_response(status_code, message):
         'headers': {'Content-Type': 'text/plain', 'Cache-Control': 'no-store'},
         'body': message,
     }
+
+
+def _to_edge_response(response):
+    """Convert a Function URL style response to the Lambda@Edge viewer-request shape (#80).
+
+    CloudFront rejects a viewer-request response that uses `statusCode` or flat header
+    values, and answers the viewer with 502. It needs `status` as a string and each
+    header as a list of `key`/`value` entries under a lower-case name. `multiValueHeaders`
+    (several `Set-Cookie` values) become several entries of one header.
+    """
+    code = int(response.get('statusCode', 500))
+    headers = {}
+    for name, value in (response.get('headers') or {}).items():
+        headers.setdefault(name.lower(), []).append({'key': name, 'value': str(value)})
+    for name, values in (response.get('multiValueHeaders') or {}).items():
+        for value in values:
+            headers.setdefault(name.lower(), []).append({'key': name, 'value': str(value)})
+    try:
+        description = http.HTTPStatus(code).phrase
+    except ValueError:
+        description = ''
+    edge = {'status': str(code), 'statusDescription': description, 'headers': headers}
+    if 'body' in response:
+        edge['body'] = response['body']
+    return edge
+
+
+def lambda_handler(event, context):
+    """Entry point. A CloudFront event gets the Lambda@Edge response shape; a Function
+    URL event keeps the shape `_handle` returns."""
+    response = _handle(event, context)
+    if 'Records' in event:
+        return _to_edge_response(response)
+    return response
