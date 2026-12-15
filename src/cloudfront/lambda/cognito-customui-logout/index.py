@@ -10,6 +10,7 @@ POST only — CSRF is mitigated by SameSite=Lax on the session cookie (a cross-o
 form cannot submit with the cookie attached).
 """
 
+import http
 import base64
 import hashlib
 import hmac
@@ -85,7 +86,7 @@ def _read_edge_request(event):
     return method, cookie_header
 
 
-def lambda_handler(event, context):
+def _handle(event, context):
     method, cookie_header = _read_edge_request(event)
 
     if method != 'POST':
@@ -163,3 +164,37 @@ def lambda_handler(event, context):
         'headers': {'Location': post_logout_redirect, 'Cache-Control': 'no-store'},
         'multiValueHeaders': {'Set-Cookie': [clear_auth_cookie]},
     }
+
+
+def _to_edge_response(response):
+    """Convert a Function URL style response to the Lambda@Edge viewer-request shape (#80).
+
+    CloudFront rejects a viewer-request response that uses `statusCode` or flat header
+    values, and answers the viewer with 502. It needs `status` as a string and each
+    header as a list of `key`/`value` entries under a lower-case name. `multiValueHeaders`
+    (several `Set-Cookie` values) become several entries of one header.
+    """
+    code = int(response.get('statusCode', 500))
+    headers = {}
+    for name, value in (response.get('headers') or {}).items():
+        headers.setdefault(name.lower(), []).append({'key': name, 'value': str(value)})
+    for name, values in (response.get('multiValueHeaders') or {}).items():
+        for value in values:
+            headers.setdefault(name.lower(), []).append({'key': name, 'value': str(value)})
+    try:
+        description = http.HTTPStatus(code).phrase
+    except ValueError:
+        description = ''
+    edge = {'status': str(code), 'statusDescription': description, 'headers': headers}
+    if 'body' in response:
+        edge['body'] = response['body']
+    return edge
+
+
+def lambda_handler(event, context):
+    """Entry point. A CloudFront event gets the Lambda@Edge response shape; a Function
+    URL event keeps the shape `_handle` returns."""
+    response = _handle(event, context)
+    if 'Records' in event:
+        return _to_edge_response(response)
+    return response

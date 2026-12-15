@@ -12,6 +12,7 @@ it is rotated (old record deleted); otherwise the existing token is re-keyed und
 new jti. If the refresh token is invalid/expired, the customer is redirected to /login.
 """
 
+import http
 import base64
 import hashlib
 import hmac
@@ -122,7 +123,7 @@ def error_response(status_code, message):
     return {'statusCode': status_code, 'headers': {'Content-Type': 'text/plain', 'Cache-Control': 'no-store'}, 'body': message}
 
 
-def lambda_handler(event, context):
+def _handle(event, context):
     query_string, cookie_header = _read_edge_request(event)
     config = get_config_cached()
 
@@ -208,3 +209,37 @@ def lambda_handler(event, context):
                    f'SameSite=Lax; Path=/; Expires={expires_str}')
     logger.info(f'Session refreshed: {jti} -> {new_jti}')
     return {'statusCode': 302, 'headers': {'Location': return_to, 'Set-Cookie': auth_cookie, 'Cache-Control': 'no-store'}}
+
+
+def _to_edge_response(response):
+    """Convert a Function URL style response to the Lambda@Edge viewer-request shape (#80).
+
+    CloudFront rejects a viewer-request response that uses `statusCode` or flat header
+    values, and answers the viewer with 502. It needs `status` as a string and each
+    header as a list of `key`/`value` entries under a lower-case name. `multiValueHeaders`
+    (several `Set-Cookie` values) become several entries of one header.
+    """
+    code = int(response.get('statusCode', 500))
+    headers = {}
+    for name, value in (response.get('headers') or {}).items():
+        headers.setdefault(name.lower(), []).append({'key': name, 'value': str(value)})
+    for name, values in (response.get('multiValueHeaders') or {}).items():
+        for value in values:
+            headers.setdefault(name.lower(), []).append({'key': name, 'value': str(value)})
+    try:
+        description = http.HTTPStatus(code).phrase
+    except ValueError:
+        description = ''
+    edge = {'status': str(code), 'statusDescription': description, 'headers': headers}
+    if 'body' in response:
+        edge['body'] = response['body']
+    return edge
+
+
+def lambda_handler(event, context):
+    """Entry point. A CloudFront event gets the Lambda@Edge response shape; a Function
+    URL event keeps the shape `_handle` returns."""
+    response = _handle(event, context)
+    if 'Records' in event:
+        return _to_edge_response(response)
+    return response
