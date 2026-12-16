@@ -47,6 +47,8 @@ const auditLogs = new AuditLogArchive(this, 'AuditLogs', {
 | `kmsKey` | `IKey` | Yes | - | KMS key for encryption |
 | `retentionDays` | `number` | No | 30 | CloudWatch Logs retention in days |
 | `archiveRetentionDays` | `number` | No | 365 | S3 archive retention in days |
+| `versioned` | `boolean` | No | false | Keep old copies when an object is deleted or overwritten. Old versions expire after `archiveRetentionDays` |
+| `objectLock` | `{ mode: 'GOVERNANCE' \| 'COMPLIANCE'; days: number }` | No | none | S3 Object Lock default retention. Implies `versioned`. `days` must not exceed `archiveRetentionDays` or synth fails |
 | `bucketName` | `string` | No | Auto-generated | S3 bucket name |
 | `databaseName` | `string` | No | `audit_logs` | Glue database name |
 

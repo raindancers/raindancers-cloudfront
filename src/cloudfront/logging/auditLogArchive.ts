@@ -10,6 +10,22 @@ import {
 } from 'aws-cdk-lib';
 import * as constructs from 'constructs';
 
+/**
+ * S3 Object Lock settings for the archive bucket.
+ */
+export interface AuditLogArchiveObjectLock {
+  /**
+   * GOVERNANCE lets principals with s3:BypassGovernanceRetention remove
+   * locked versions. COMPLIANCE lets nobody, including the root user.
+   */
+  readonly mode: 'GOVERNANCE' | 'COMPLIANCE';
+  /**
+   * Default retention in days for each new object. Must not be longer than
+   * `archiveRetentionDays`.
+   */
+  readonly days: number;
+}
+
 export interface AuditLogArchiveProps {
   readonly logGroupNames: string[];
   readonly kmsKey: kms.IKey;
@@ -18,6 +34,18 @@ export interface AuditLogArchiveProps {
   readonly bucketName?: string;
   readonly databaseName?: string;
   readonly removalPolicy?: RemovalPolicy;
+  /**
+   * Turn on bucket versioning, so a delete or overwrite keeps the previous
+   * copy. Old versions expire `archiveRetentionDays` after they are replaced.
+   * @default false
+   */
+  readonly versioned?: boolean;
+  /**
+   * Turn on S3 Object Lock with a default retention. Implies `versioned`.
+   * Synth fails if `days` is longer than `archiveRetentionDays`.
+   * @default - no Object Lock
+   */
+  readonly objectLock?: AuditLogArchiveObjectLock;
 }
 
 export class AuditLogArchive extends constructs.Construct {
@@ -33,6 +61,32 @@ export class AuditLogArchive extends constructs.Construct {
     const databaseName = props.databaseName ?? 'audit_logs';
     const tableName = 'logs';
 
+    const objectLock = props.objectLock;
+    if (objectLock) {
+      if (!Number.isInteger(objectLock.days) || objectLock.days < 1) {
+        throw new Error('AuditLogArchive: objectLock.days must be a whole number of at least 1');
+      }
+      if (objectLock.days > archiveRetentionDays) {
+        throw new Error(
+          `AuditLogArchive: objectLock.days (${objectLock.days}) must not be longer than archiveRetentionDays (${archiveRetentionDays})`,
+        );
+      }
+    }
+    const versioned = props.versioned === true || objectLock !== undefined;
+
+    const lifecycleRules: s3.LifecycleRule[] = [{
+      id: 'delete-old-logs',
+      enabled: true,
+      expiration: core.Duration.days(archiveRetentionDays),
+    }];
+    if (versioned) {
+      lifecycleRules.push({
+        id: 'expire-old-versions',
+        enabled: true,
+        noncurrentVersionExpiration: core.Duration.days(archiveRetentionDays),
+      });
+    }
+
     // Create S3 bucket for audit log archive
     this.bucket = new s3.Bucket(this, 'Bucket', {
       bucketName: props.bucketName ?? `audit-logs-${core.Stack.of(this).account}-${core.Stack.of(this).region}`,
@@ -43,11 +97,14 @@ export class AuditLogArchive extends constructs.Construct {
         archiveAccessTierTime: core.Duration.days(90),
         deepArchiveAccessTierTime: core.Duration.days(180),
       }],
-      lifecycleRules: [{
-        id: 'delete-old-logs',
-        enabled: true,
-        expiration: core.Duration.days(archiveRetentionDays),
-      }],
+      versioned,
+      ...(objectLock ? {
+        objectLockEnabled: true,
+        objectLockDefaultRetention: objectLock.mode === 'COMPLIANCE'
+          ? s3.ObjectLockRetention.compliance(core.Duration.days(objectLock.days))
+          : s3.ObjectLockRetention.governance(core.Duration.days(objectLock.days)),
+      } : {}),
+      lifecycleRules,
       removalPolicy: props.removalPolicy ?? RemovalPolicy.RETAIN,
       autoDeleteObjects: props.removalPolicy === RemovalPolicy.DESTROY,
     });
