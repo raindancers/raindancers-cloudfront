@@ -4,6 +4,7 @@ var crypto = require('crypto');
 const kvsHandle = cf.kvs();
 
 const AZURE_TENANT_ID = 'TENANT_ID_PLACEHOLDER';
+const AZURE_AUTHENTICATION_DOMAIN = 'AUTHENTICATION_DOMAIN_PLACEHOLDER';
 const AZURE_CLIENT_ID = 'CLIENT_ID_PLACEHOLDER';
 const REDIRECT_URI = 'REDIRECT_URI_PLACEHOLDER';
 const COOKIE_DOMAIN = 'COOKIE_DOMAIN_PLACEHOLDER';
@@ -116,7 +117,7 @@ function buildAzureAuthUrl(state, codeChallenge, host) {
         'code_challenge_method=S256'
     ];
     
-    return 'https://login.microsoftonline.com/' + AZURE_TENANT_ID + 
+    return 'https://' + AZURE_AUTHENTICATION_DOMAIN + '/' + AZURE_TENANT_ID + 
            '/oauth2/v2.0/authorize?' + params.join('&');
 }
 

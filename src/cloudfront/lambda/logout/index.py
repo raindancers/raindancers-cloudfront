@@ -220,12 +220,13 @@ def _handle(event, context):
 
     # Build Entra logout redirect URL
     tenant_id = config.get('azure_tenant_id', '')
+    authentication_domain = config.get('azure_authentication_domain', 'login.microsoftonline.com')
     post_logout_redirect = '/'
     if cookie_domain:
         post_logout_redirect = f'https://{cookie_domain.lstrip(".")}/'
 
     entra_logout_url = (
-        f'https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/logout'
+        f'https://{authentication_domain}/{tenant_id}/oauth2/v2.0/logout'
         f'?post_logout_redirect_uri={urllib.parse.quote(post_logout_redirect)}'
     )
 

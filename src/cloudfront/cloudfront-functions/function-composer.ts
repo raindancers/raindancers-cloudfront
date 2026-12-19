@@ -5,6 +5,8 @@ import { Extension, ExtensionConfig, RoleMatchMode } from '../patterns/securedCl
 
 export interface ComposerConfig {
   readonly tenantId?: string;
+  /** Domain of the Azure authentication endpoints, e.g. `login.microsoftonline.com` or `<tenant-subdomain>.ciamlogin.com`. */
+  readonly authenticationDomain?: string;
   readonly cognitoDomain?: string;
   readonly clientId?: string;
   readonly redirectUri?: string;
@@ -130,6 +132,7 @@ export class FunctionComposer {
         if (composerConfig.tenantId) {
           authModule = authModule.replace(/TENANT_ID_PLACEHOLDER/g, composerConfig.tenantId);
         }
+        authModule = authModule.replace(/AUTHENTICATION_DOMAIN_PLACEHOLDER/g, composerConfig.authenticationDomain ?? 'login.microsoftonline.com');
         if (composerConfig.clientId) {
           authModule = authModule.replace(/CLIENT_ID_PLACEHOLDER/g, composerConfig.clientId);
         }

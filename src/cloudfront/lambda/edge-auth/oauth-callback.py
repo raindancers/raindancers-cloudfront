@@ -148,11 +148,23 @@ def get_federated_token(sts_audience):
         logger.error(f'Requirements: boto3 >= 1.35.36, Outbound Identity Federation enabled')
         raise
 
-def exchange_code_for_token(code, azure_tenant_id, azure_client_id, redirect_uri, sts_audience, code_verifier):
+DEFAULT_AUTHENTICATION_DOMAIN = 'login.microsoftonline.com'
+
+
+def token_issuer(authentication_domain, azure_tenant_id):
+    """Issuer of tokens from the authentication domain. External ID
+    (ciamlogin.com) tenants use the tenant ID as the issuer's subdomain."""
+    host = authentication_domain
+    if authentication_domain.endswith('.ciamlogin.com'):
+        host = f'{azure_tenant_id}.ciamlogin.com'
+    return f'https://{host}/{azure_tenant_id}/v2.0'
+
+
+def exchange_code_for_token(code, azure_tenant_id, azure_client_id, redirect_uri, sts_audience, code_verifier, authentication_domain=DEFAULT_AUTHENTICATION_DOMAIN):
     """Exchange authorization code for JWT token using federated identity with PKCE"""
     logger.info(f'Starting token exchange with Azure AD (PKCE enabled)')
     logger.info(f'Tenant ID: {azure_tenant_id}, Client ID: {azure_client_id}')
-    token_url = f'https://login.microsoftonline.com/{azure_tenant_id}/oauth2/v2.0/token'
+    token_url = f'https://{authentication_domain}/{azure_tenant_id}/oauth2/v2.0/token'
     
     # Use federated identity - no client secret needed
     # Lambda role has federated credential configured in Azure AD
@@ -204,11 +216,11 @@ def exchange_code_for_token(code, azure_tenant_id, azure_client_id, redirect_uri
         logger.error(f'Unexpected error during token exchange: {type(e).__name__}: {str(e)}')
         raise
 
-def validate_jwt_token(id_token, azure_tenant_id, azure_client_id):
+def validate_jwt_token(id_token, azure_tenant_id, azure_client_id, authentication_domain=DEFAULT_AUTHENTICATION_DOMAIN):
     """Validate JWT token from Azure AD"""
     logger.info('Starting JWT token validation')
     # Get Azure AD public keys
-    jwks_url = f'https://login.microsoftonline.com/{azure_tenant_id}/discovery/v2.0/keys'
+    jwks_url = f'https://{authentication_domain}/{azure_tenant_id}/discovery/v2.0/keys'
     logger.info(f'Fetching JWKS from: {jwks_url}')
     
     with urllib.request.urlopen(jwks_url) as response:
@@ -241,7 +253,7 @@ def validate_jwt_token(id_token, azure_tenant_id, azure_client_id):
         jwk.key,
         algorithms=['RS256'],
         audience=azure_client_id,
-        issuer=f'https://login.microsoftonline.com/{azure_tenant_id}/v2.0'
+        issuer=token_issuer(authentication_domain, azure_tenant_id)
     )
     logger.info(f'JWT validation successful, user: {payload.get("email", payload.get("preferred_username", "unknown"))}')
     
@@ -536,13 +548,13 @@ def _remint_session(config, session, requested, ttl_exp, cookie_prefix, cookie_d
     return None, set_cookie_headers, new_jti
 
 
-def exchange_refresh_token(refresh_token, azure_tenant_id, azure_client_id, sts_audience):
+def exchange_refresh_token(refresh_token, azure_tenant_id, azure_client_id, sts_audience, authentication_domain=DEFAULT_AUTHENTICATION_DOMAIN):
     """Exchange a stored Entra refresh token for a new token set.
 
     Same federated client assertion as the code exchange. Raises
     urllib.error.HTTPError when Entra refuses (expired / revoked token).
     """
-    token_url = f'https://login.microsoftonline.com/{azure_tenant_id}/oauth2/v2.0/token'
+    token_url = f'https://{authentication_domain}/{azure_tenant_id}/oauth2/v2.0/token'
     data = {
         'grant_type': 'refresh_token',
         'client_id': azure_client_id,
@@ -655,6 +667,7 @@ def handle_refresh(request):
             config['azure_tenant_id'],
             config['azure_client_id'],
             config.get('sts_audience', 'sts.amazonaws.com'),
+            config.get('azure_authentication_domain', DEFAULT_AUTHENTICATION_DOMAIN),
         )
     except urllib.error.HTTPError as e:
         logger.error(f'refresh: Entra refused the refresh token ({e.code})')
@@ -771,6 +784,7 @@ def lambda_handler(event, context):
     try:
         config = get_config_cached()
         azure_tenant_id = config['azure_tenant_id']
+        authentication_domain = config.get('azure_authentication_domain', DEFAULT_AUTHENTICATION_DOMAIN)
         azure_client_id = config['azure_client_id']
         redirect_uri = config['redirect_uri']
         sts_audience = config.get('sts_audience', 'sts.amazonaws.com')
@@ -940,13 +954,13 @@ def lambda_handler(event, context):
     try:
         # Exchange code for tokens
         logger.info('Step 1: Exchanging authorization code for tokens (with PKCE)')
-        token_response = exchange_code_for_token(code, azure_tenant_id, azure_client_id, redirect_uri, sts_audience, code_verifier)
+        token_response = exchange_code_for_token(code, azure_tenant_id, azure_client_id, redirect_uri, sts_audience, code_verifier, authentication_domain)
         id_token = token_response['id_token']
         logger.info('Step 1 complete: Received id_token from Azure')
         
         # Validate JWT
         logger.info('Step 2: Validating JWT token')
-        payload = validate_jwt_token(id_token, azure_tenant_id, azure_client_id)
+        payload = validate_jwt_token(id_token, azure_tenant_id, azure_client_id, authentication_domain)
         logger.info('Step 2 complete: JWT token validated successfully')
         
         # Store Azure AD JWT reference for IAM authorization

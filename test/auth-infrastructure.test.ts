@@ -53,6 +53,28 @@ describe('AuthInfrastructure — scope token size guard (Entra, 0.0.53)', () => 
     expect(tpl).toContain('\\"scope_token_max_bytes\\":\\"6000\\"');
   });
 
+  test('authenticationDomain defaults to login.microsoftonline.com and is published to SSM', () => {
+    const app = new core.App();
+    const stack = new core.Stack(app, 'DomainDefaultStack', { env: { account: '123456789012', region: 'ap-southeast-2' } });
+    new AuthInfrastructure(stack, 'Auth', {
+      zoneName: 'admin.example.com',
+      tenantId: 'tenant-123',
+      clientId: 'client-abc',
+      oauth2CallbackRoleName: 'oauth2-callback-role',
+      appSpec: { name: 'admin' },
+    });
+    const tpl = configSecretTemplate(Template.fromStack(stack));
+    expect(tpl).toContain('\\"azure_authentication_domain\\":\\"login.microsoftonline.com\\"');
+  });
+
+  test('authenticationDomain for an External ID tenant is used for the config and OIDC provider', () => {
+    const template = base('CiamStack', { authenticationDomain: 'contoso.ciamlogin.com' });
+    expect(configSecretTemplate(template)).toContain('\\"azure_authentication_domain\\":\\"contoso.ciamlogin.com\\"');
+    template.hasResourceProperties('Custom::AWSCDKOpenIdConnectProvider', {
+      Url: 'https://tenant-123.ciamlogin.com/tenant-123/v2.0',
+    });
+  });
+
   test('the existing Entra config keys remain present (no regression)', () => {
     const tpl = configSecretTemplate(base('KeysStack'));
     expect(tpl).toContain('azure_tenant_id');

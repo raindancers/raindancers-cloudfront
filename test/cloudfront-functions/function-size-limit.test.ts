@@ -49,6 +49,7 @@ describe('CloudFront Function size limit', () => {
     };
     code = code
       .replace('TENANT_ID_PLACEHOLDER', 'de413a9b-e275-4ae5-8845-21535a89f25c')
+      .replace('AUTHENTICATION_DOMAIN_PLACEHOLDER', 'login.microsoftonline.com')
       .replace('CLIENT_ID_PLACEHOLDER', '872b262d-64c8-449a-91c8-38e13afa3c03')
       .replace('REDIRECT_URI_PLACEHOLDER', 'https://example.com/oauth2/callback')
       .replace('COOKIE_DOMAIN_PLACEHOLDER', '.example.com')

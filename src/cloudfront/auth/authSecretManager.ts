@@ -13,6 +13,8 @@ export interface AuthSecretManagerProps {
   readonly tableName: string;
   readonly tableRegion: string;
   readonly azureTenantId: string;
+  /** Domain of the Azure authentication endpoints. @default 'login.microsoftonline.com' */
+  readonly azureAuthenticationDomain?: string;
   readonly azureClientId: string;
   readonly stsAudience: string;
   readonly cookieDomain?: string;
@@ -135,6 +137,7 @@ export class AuthSecretManager extends constructs.Construct {
     const configSecretName = `cloudfront-auth-config-${props.domainName}`;
     const configTemplate: Record<string, string> = {
       azure_tenant_id: props.azureTenantId,
+      azure_authentication_domain: props.azureAuthenticationDomain ?? 'login.microsoftonline.com',
       azure_client_id: props.azureClientId,
       redirect_uri: `https://${props.domainName}/oauth2/callback`,
       sts_audience: props.stsAudience,

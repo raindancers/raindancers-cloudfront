@@ -37,6 +37,15 @@ function validateGroupNames(groups: string[]): void {
 // SHA-1 fingerprint of DigiCert Global Root G2 (Azure AD root CA). Stable 10-20 years.
 const AZURE_AD_THUMBPRINT = '6938fd4d98bab03faadb97b34396831e3780aea1';
 
+/**
+ * Issuer of the tokens for an authentication domain. External ID (ciamlogin.com)
+ * tenants use the tenant ID as the subdomain of the issuer.
+ */
+export function entraIssuer(authenticationDomain: string, tenantId: string) {
+  const host = authenticationDomain.endsWith('.ciamlogin.com') ? `${tenantId}.ciamlogin.com` : authenticationDomain;
+  return `https://${host}/${tenantId}/v2.0`;
+}
+
 export interface AppSpec {
   readonly name: string;
   readonly groups?: string[];
@@ -48,6 +57,13 @@ export interface AuthInfrastructureProps {
   /** Domains permitted as the request host during OAuth callback (e.g. subdomains served by the distribution). @default [zoneName] */
   readonly allowedDomains?: string[];
   readonly tenantId: string;
+  /**
+   * Domain of the Azure authentication endpoints. Use
+   * `<tenant-subdomain>.ciamlogin.com` for a Microsoft Entra External ID
+   * (customer) tenant.
+   * @default 'login.microsoftonline.com'
+   */
+  readonly authenticationDomain?: string;
   readonly clientId: string;
   readonly oauth2CallbackRoleName: string;
   readonly appSpec: AppSpec;
@@ -137,6 +153,7 @@ export class AuthInfrastructure extends constructs.Construct {
     }
 
     this.tenantId = props.tenantId;
+    const authenticationDomain = props.authenticationDomain ?? 'login.microsoftonline.com';
     this.clientId = props.clientId;
     this.oauth2CallbackRoleName = props.oauth2CallbackRoleName;
 
@@ -151,6 +168,7 @@ export class AuthInfrastructure extends constructs.Construct {
       tableName: authSecurityTable.table.tableName,
       tableRegion: core.Stack.of(this).region,
       azureTenantId: props.tenantId,
+      azureAuthenticationDomain: authenticationDomain,
       azureClientId: props.clientId,
       stsAudience: 'api://AzureADTokenExchange',
       securityAlertsTopicArn: props.securityAlertsTopicArn,
@@ -197,7 +215,7 @@ export class AuthInfrastructure extends constructs.Construct {
       oidcProvider = iam.OpenIdConnectProvider.fromOpenIdConnectProviderArn(this, 'OidcProvider', props.existingOidcProviderArn);
     } else {
       oidcProvider = new iam.OpenIdConnectProvider(this, 'OidcProvider', {
-        url: `https://login.microsoftonline.com/${props.tenantId}/v2.0`,
+        url: entraIssuer(authenticationDomain, props.tenantId),
         clientIds: [props.clientId],
         thumbprints: [AZURE_AD_THUMBPRINT],
       });
@@ -232,6 +250,7 @@ export class AuthInfrastructure extends constructs.Construct {
       authTableArn: authSecurityTable.table.tableArn,
       kvsArn: secretManager.kvs.keyValueStoreArn,
       tenantId: props.tenantId,
+      authenticationDomain,
       clientId: props.clientId,
       oauth2CallbackRoleName: props.oauth2CallbackRoleName,
     };

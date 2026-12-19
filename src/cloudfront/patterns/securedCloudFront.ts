@@ -193,6 +193,7 @@ export class SecuredCloudFront<TRole extends string = string> extends constructs
   private lastCreatedFunction: cloudfront.Function | undefined;
   private readonly tlsOriginRequestPolicy: cloudfront.OriginRequestPolicy;
   private readonly tenantId: string;
+  private readonly authenticationDomain: string;
   private readonly clientId: string;
   private readonly redirectUri: string;
   private readonly cookieDomain: string;
@@ -213,6 +214,7 @@ export class SecuredCloudFront<TRole extends string = string> extends constructs
     const authTableArn = ssm.StringParameter.valueForStringParameter(this, `${p}/authTableArn`);
     const kvsArn = ssm.StringParameter.valueForStringParameter(this, `${p}/kvsArn`);
     const tenantId = ssm.StringParameter.valueForStringParameter(this, `${p}/tenantId`);
+    const authenticationDomain = ssm.StringParameter.valueForStringParameter(this, `${p}/authenticationDomain`);
     const clientId = ssm.StringParameter.valueForStringParameter(this, `${p}/clientId`);
     const oauth2CallbackRoleName = ssm.StringParameter.valueForStringParameter(this, `${p}/oauth2CallbackRoleName`);
 
@@ -311,6 +313,7 @@ export class SecuredCloudFront<TRole extends string = string> extends constructs
     const kvs = cloudfront.KeyValueStore.fromKeyValueStoreArn(this, 'KVS', kvsArn);
     this.kvs = kvs;
     this.tenantId = tenantId;
+    this.authenticationDomain = authenticationDomain;
     this.clientId = clientId;
     this.redirectUri = redirectUri;
     this.cookieDomain = props.cookieDomain || '';
@@ -408,6 +411,7 @@ def get_config():
 
     const authCheckCode = this.loadAndReplaceAuthCheckCode(
       tenantId,
+      authenticationDomain,
       clientId,
       redirectUri,
     );
@@ -860,6 +864,7 @@ def get_config():
       // Generate combined function code with Azure AD configuration
       const code = this.functionComposer.compose(extensions, config, {
         tenantId: this.tenantId,
+        authenticationDomain: this.authenticationDomain,
         clientId: this.clientId,
         redirectUri: this.redirectUri,
         cookieDomain: this.cookieDomain,
@@ -941,10 +946,11 @@ def get_config():
     return `https://${domainNames[0]}/oauth2/callback`;
   }
 
-  private loadAndReplaceAuthCheckCode(tenantId: string, clientId: string, redirectUri: string): string {
+  private loadAndReplaceAuthCheckCode(tenantId: string, authenticationDomain: string, clientId: string, redirectUri: string): string {
     const codePath = path.join(__dirname, '../cloudfront-functions/auth-check.js');
     let code = fs.readFileSync(codePath, 'utf-8');
     code = code.replace('TENANT_ID_PLACEHOLDER', tenantId);
+    code = code.replace('AUTHENTICATION_DOMAIN_PLACEHOLDER', authenticationDomain);
     code = code.replace('CLIENT_ID_PLACEHOLDER', clientId);
     code = code.replace('REDIRECT_URI_PLACEHOLDER', redirectUri);
     code = code.replace('COOKIE_DOMAIN_PLACEHOLDER', this.cookieDomain);
