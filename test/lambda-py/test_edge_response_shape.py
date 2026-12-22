@@ -125,6 +125,17 @@ class CustomUiRefresh(EdgeShape):
         self.assertEqual(self.header(r, 'location'), ['/uk/account'])
         self.assertTrue(self.header(r, 'set-cookie')[0].startswith('__Host-auth_session=ey'))
 
+    def test_refresh_keeps_auth_time_and_resets_iat(self):
+        old = _session_jwt({'jti': 'sess_old', 'sub': 'u1', 'exp': 1, 'iat': 1000, 'auth_time': 1000})
+        self.h.dynamodb.get_item.return_value = {'Item': {'refresh_token': {'S': 'rt'}}}
+        self.h.cognito_idp.initiate_auth.return_value = {'AuthenticationResult': {'ExpiresIn': 3600}}
+        r = self.h.lambda_handler(_edge_event(cookie='__Host-auth_session=' + old), None)
+        new = self.header(r, 'set-cookie')[0].split(';')[0].split('=', 1)[1]
+        seg = new.split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(seg + '=' * (-len(seg) % 4)))
+        self.assertEqual(claims['auth_time'], 1000)
+        self.assertGreater(claims['iat'], 1000)
+
     def test_function_url_event_keeps_status_code(self):
         r = self.h.lambda_handler({'rawQueryString': '', 'cookies': []}, None)
         self.assertEqual(r['statusCode'], 302)

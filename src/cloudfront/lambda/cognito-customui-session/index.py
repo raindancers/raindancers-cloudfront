@@ -364,6 +364,9 @@ def lambda_handler(event, context):
         'customer_id': customer_id,
         'jti': jti,
         'iat': now,
+        # Sign-in time. The refresh Lambda copies it forward unchanged, so it marks the
+        # last real sign-in; a step-up action reads it to skip the emailed code.
+        'auth_time': now,
         'exp': exp,
         'iss': claims.get('iss', ''),
     }
