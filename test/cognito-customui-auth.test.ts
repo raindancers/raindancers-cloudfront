@@ -450,3 +450,86 @@ describe('CognitoCustomUiAuth asset determinism (regression: CloudFront churn)',
     expect(b).toEqual(a);
   });
 });
+
+describe('CognitoCustomUiAuth extraConfigSecretName', () => {
+  function build(overrides: Record<string, unknown>): { template: Template; configs: string[] } {
+    const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'customui-secretname-'));
+    const app = new core.App({ outdir });
+    const stack = new core.Stack(app, 'SecretNameStack', { env: { account: '123456789012', region: 'us-east-1' } });
+    const cert = acm.Certificate.fromCertificateArn(stack, 'Cert', 'arn:aws:acm:us-east-1:123456789012:certificate/abc');
+    new CognitoCustomUiAuth(stack, 'Auth', {
+      domainNames: ['shop.example.com'],
+      certificate: cert,
+      authSsmParamPrefix: '/auth/shop.example.com',
+      authRegion: 'us-east-1',
+      identityLinkingHookUrl: 'https://shop.example.com/hooks/identity',
+      defaultBehavior: { origin: new origins.HttpOrigin('origin.example.com') },
+      ...overrides,
+    });
+    const template = Template.fromStack(stack);
+    app.synth();
+    const configs: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(p);
+        } else if (entry.name === 'config_generated.py') {
+          configs.push(fs.readFileSync(p, 'utf8'));
+        }
+      }
+    };
+    walk(outdir);
+    return { template, configs };
+  }
+
+  test('default name is unchanged in the secret and the generated config', () => {
+    const { template, configs } = build({});
+    template.hasResourceProperties('AWS::SecretsManager::Secret', {
+      Name: 'cloudfront-customui-config-shop.example.com',
+      Description: 'Custom-UI auth config overrides for shop.example.com',
+    });
+    expect(configs.length).toBeGreaterThan(0);
+    for (const c of configs) {
+      expect(c).toContain('EXTRA_SECRET_NAME = "cloudfront-customui-config-shop.example.com"');
+    }
+  });
+
+  test('an explicit name is used by the secret AND the generated config', () => {
+    const { template, configs } = build({ extraConfigSecretName: 'cloudfront-customui-config-new/shop.example.com' });
+    template.hasResourceProperties('AWS::SecretsManager::Secret', { Name: 'cloudfront-customui-config-new/shop.example.com' });
+    template.resourcePropertiesCountIs('AWS::SecretsManager::Secret', { Name: 'cloudfront-customui-config-shop.example.com' }, 0);
+    expect(configs.length).toBeGreaterThan(0);
+    for (const c of configs) {
+      expect(c).toContain('EXTRA_SECRET_NAME = "cloudfront-customui-config-new/shop.example.com"');
+      expect(c).toContain('BASE_SECRET_NAME = "cloudfront-auth-config-shop.example.com"');
+    }
+  });
+
+  test('empty domainNames works when both secret names are given', () => {
+    const { template, configs } = build({
+      domainNames: [],
+      configSecretName: 'base-name',
+      extraConfigSecretName: 'extra-name',
+    });
+    template.hasResourceProperties('AWS::SecretsManager::Secret', { Name: 'extra-name' });
+    for (const c of configs) {
+      expect(c).toContain('EXTRA_SECRET_NAME = "extra-name"');
+      expect(c).not.toContain('undefined');
+    }
+  });
+
+  test('empty domainNames without both names throws', () => {
+    expect(() => build({ domainNames: [] })).toThrow(/domainNames is empty/);
+    expect(() => build({ domainNames: [], configSecretName: 'base-name' })).toThrow(/domainNames is empty/);
+    expect(() => build({ domainNames: [], extraConfigSecretName: 'extra-name' })).toThrow(/domainNames is empty/);
+  });
+
+  test.each(['', 'has space', 'bad*char', 'a'.repeat(513)])('invalid name (case %#) throws', (name) => {
+    expect(() => build({ extraConfigSecretName: name })).toThrow(/extraConfigSecretName must be 1-512/);
+  });
+
+  test('a token name skips validation', () => {
+    expect(() => build({ extraConfigSecretName: core.Lazy.string({ produce: () => 'x' }) })).not.toThrow(/extraConfigSecretName must be/);
+  });
+});
