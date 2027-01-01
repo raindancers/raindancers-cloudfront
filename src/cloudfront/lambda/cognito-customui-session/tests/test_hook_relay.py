@@ -184,6 +184,21 @@ class HandlerWithRelayTest(unittest.TestCase):
         self.assertEqual(out['status'], '409')
 
 
+class AuthTimeClaimTest(unittest.TestCase):
+    def test_the_session_cookie_carries_auth_time_equal_to_iat(self):
+        _reset(_relay_config())
+        client = MagicMock()
+        client.invoke.return_value = _invoke_result({'status': 200, 'body': {'customer_id': 'cus_9'}})
+        with patch.object(index, 'validate_id_token', return_value=dict(_VALID_CLAIMS)), \
+                patch.object(index, 'get_relay_client', return_value=client):
+            out = index.lambda_handler(_event(), None)
+        cookie = out['headers']['set-cookie'][0]['value'].split(';')[0].split('=', 1)[1]
+        segment = cookie.split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(segment + '=' * (-len(segment) % 4)))
+        self.assertIn('auth_time', claims)
+        self.assertEqual(claims['auth_time'], claims['iat'])
+
+
 class UrlPathUnchangedTest(unittest.TestCase):
     def test_without_a_relay_the_url_and_bearer_secret_are_used_as_before(self):
         _reset(dict(_BASE_CONFIG, post_auth_hook_url='https://api.example.test/hooks/identity-link'))
