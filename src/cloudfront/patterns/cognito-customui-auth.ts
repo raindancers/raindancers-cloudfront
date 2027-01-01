@@ -39,7 +39,12 @@ export interface CognitoCustomUiAuthProps<TRole extends string = string> {
    * clear error rather than an L1 override.
    */
   readonly defaultBehavior?: cloudfront.BehaviorOptions;
-  /** Domain names for the auth config (allowed_domains); first is canonical. Required in both modes. */
+  /**
+   * Domain names for the auth config (allowed_domains); first is canonical. Required in both modes.
+   * May be empty (a distribution with no host name) only when both
+   * {@link configSecretName} and {@link extraConfigSecretName} are set, because the
+   * default secret names are derived from the first entry.
+   */
   readonly domainNames: string[];
   /**
    * Name of the shared session config secret the edge Lambdas fetch by name.
@@ -48,6 +53,17 @@ export interface CognitoCustomUiAuthProps<TRole extends string = string> {
    * @default `cloudfront-auth-config-${domainNames[0]}`
    */
   readonly configSecretName?: string;
+  /**
+   * Name of the extra config secret this construct creates (post-auth hook URL,
+   * KVS ARN and other values that are deploy-time tokens). The same literal is
+   * used for the Secret resource and baked into the edge Lambdas' config, so the
+   * two always match. Set it when two distributions would otherwise claim the same
+   * name, for example while a host name moves between distributions: Secrets
+   * Manager will not create a name that is still in its deletion window.
+   * Must be 1-512 characters of letters, digits and `/_+=.@-`.
+   * @default `cloudfront-customui-config-${domainNames[0]}`
+   */
+  readonly extraConfigSecretName?: string;
   /** CREATE MODE: ACM certificate (us-east-1) covering {@link domainNames}. */
   readonly certificate?: acm.ICertificate;
   /** CREATE MODE: WAF web ACL ARN to associate with the created distribution. */
@@ -266,7 +282,14 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
     this.composer = new FunctionComposer();
     this.composedFunctions = new Map();
 
-    const canonicalDomain = props.domainNames[0];
+    const canonicalDomain: string | undefined = props.domainNames[0];
+    if (canonicalDomain === undefined && (props.configSecretName === undefined || props.extraConfigSecretName === undefined)) {
+      throw new Error('CognitoCustomUiAuth: domainNames is empty, so configSecretName and extraConfigSecretName must both be set (the default secret names are derived from domainNames[0]).');
+    }
+    if (props.extraConfigSecretName !== undefined && !core.Token.isUnresolved(props.extraConfigSecretName)
+      && !/^[A-Za-z0-9/_+=.@-]{1,512}$/.test(props.extraConfigSecretName)) {
+      throw new Error(`CognitoCustomUiAuth: extraConfigSecretName must be 1-512 characters of [A-Za-z0-9/_+=.@-], got '${props.extraConfigSecretName}'.`);
+    }
     const baseSecretName = props.configSecretName ?? `cloudfront-auth-config-${canonicalDomain}`;
     const sessionIssuancePath = props.sessionIssuancePath ?? '/auth/session';
 
@@ -279,7 +302,7 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
     // then fails with `ValidationException: Invalid name`, the extra config
     // (post_auth_hook_url, kvs_arn, post_auth_hook_secret_arn) never loads, and
     // the identity-linking hook is silently never called.
-    const extraConfigSecretName = `cloudfront-customui-config-${canonicalDomain}`;
+    const extraConfigSecretName = props.extraConfigSecretName ?? `cloudfront-customui-config-${canonicalDomain}`;
     const extraConfigSecret = new secretsmanager.Secret(this, 'CustomUiConfigSecret', {
       secretName: extraConfigSecretName,
       secretObjectValue: {
@@ -294,7 +317,7 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
             String(props.identityLinkingHookRelayTimeoutSeconds ?? 3)),
         } : {}),
       },
-      description: `Custom-UI auth config overrides for ${canonicalDomain}`,
+      description: `Custom-UI auth config overrides for ${canonicalDomain ?? extraConfigSecretName}`,
     });
 
     const staticOverrides: Record<string, string> = {
