@@ -533,3 +533,49 @@ describe('CognitoCustomUiAuth extraConfigSecretName', () => {
     expect(() => build({ extraConfigSecretName: core.Lazy.string({ produce: () => 'x' }) })).not.toThrow(/extraConfigSecretName must be/);
   });
 });
+
+describe('CognitoCustomUiAuth viewer certificate', () => {
+  function distributionConfig(overrides: Record<string, unknown>, withCert = true): any {
+    const app = new core.App();
+    const stack = new core.Stack(app, 'CertStack', { env: { account: '123456789012', region: 'us-east-1' } });
+    const cert = acm.Certificate.fromCertificateArn(stack, 'Cert', 'arn:aws:acm:us-east-1:123456789012:certificate/abc');
+    new CognitoCustomUiAuth(stack, 'Auth', {
+      domainNames: ['shop.example.com'],
+      ...(withCert ? { certificate: cert } : {}),
+      authSsmParamPrefix: '/auth/shop.example.com',
+      authRegion: 'us-east-1',
+      identityLinkingHookUrl: 'https://shop.example.com/hooks/identity',
+      defaultBehavior: { origin: new origins.HttpOrigin('origin.example.com') },
+      ...overrides,
+    });
+    const dists = Template.fromStack(stack).findResources('AWS::CloudFront::Distribution');
+    return Object.values(dists)[0].Properties.DistributionConfig;
+  }
+  const noHosts = { domainNames: [], configSecretName: 'base-name', extraConfigSecretName: 'extra-name' };
+
+  test('empty domainNames without a certificate uses only the CloudFront default certificate', () => {
+    const cfg = distributionConfig(noHosts, false);
+    expect(cfg.ViewerCertificate).toEqual({ CloudFrontDefaultCertificate: true });
+    expect(cfg.Aliases ?? []).toEqual([]);
+  });
+
+  test('empty domainNames ignores a passed certificate and minimumProtocolVersion', () => {
+    const cfg = distributionConfig({ ...noHosts, minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021 });
+    expect(cfg.ViewerCertificate).toEqual({ CloudFrontDefaultCertificate: true });
+    expect(cfg.Aliases ?? []).toEqual([]);
+  });
+
+  test('non-empty domainNames still requires the certificate', () => {
+    expect(() => distributionConfig({}, false)).toThrow(/certificate are required/);
+  });
+
+  test('non-empty domainNames keeps the TLS_V1_2_2025 floor by default', () => {
+    const cfg = distributionConfig({});
+    expect(cfg.Aliases).toEqual(['shop.example.com']);
+    expect(cfg.ViewerCertificate).toMatchObject({
+      AcmCertificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/abc',
+      MinimumProtocolVersion: 'TLSv1.2_2025',
+      SslSupportMethod: 'sni-only',
+    });
+  });
+});

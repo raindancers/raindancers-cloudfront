@@ -64,7 +64,12 @@ export interface CognitoCustomUiAuthProps<TRole extends string = string> {
    * @default `cloudfront-customui-config-${domainNames[0]}`
    */
   readonly extraConfigSecretName?: string;
-  /** CREATE MODE: ACM certificate (us-east-1) covering {@link domainNames}. */
+  /**
+   * CREATE MODE: ACM certificate (us-east-1) covering {@link domainNames}.
+   * Required when {@link domainNames} is not empty. When {@link domainNames} is
+   * empty the distribution uses the CloudFront default certificate and this is
+   * ignored (CloudFront requires the viewer certificate to hold nothing else).
+   */
   readonly certificate?: acm.ICertificate;
   /** CREATE MODE: WAF web ACL ARN to associate with the created distribution. */
   readonly webAclId?: string;
@@ -174,7 +179,9 @@ export interface CognitoCustomUiAuthProps<TRole extends string = string> {
    * CREATE MODE: minimum TLS security policy for the created distribution's
    * viewer connections. Defaults to the current-generation policy; override only
    * to relax it (not recommended). Ignored in ATTACH MODE — the passed-in
-   * distribution already fixes its own policy.
+   * distribution already fixes its own policy. Also ignored when
+   * {@link domainNames} is empty: the CloudFront default certificate fixes the
+   * policy itself.
    * @default cloudfront.SecurityPolicyProtocol.TLS_V1_2_2025
    */
   readonly minimumProtocolVersion?: cloudfront.SecurityPolicyProtocol;
@@ -236,7 +243,9 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
     if (attachMode && !props.authEndpointOrigin) {
       throw new Error('authEndpointOrigin is required when attaching to an existing distribution');
     }
-    if (!attachMode && (!props.defaultBehavior || !props.certificate)) {
+    // No host names: CloudFront allows only CloudFrontDefaultCertificate in the viewer certificate.
+    const useDefaultCertificate = props.domainNames.length === 0;
+    if (!attachMode && (!props.defaultBehavior || (!props.certificate && !useDefaultCertificate))) {
       throw new Error('defaultBehavior and certificate are required when creating a distribution');
     }
 
@@ -496,7 +505,9 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
 
       this.distribution = new cloudfront.Distribution(this, 'Distribution', {
         httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
-        minimumProtocolVersion: props.minimumProtocolVersion ?? cloudfront.SecurityPolicyProtocol.TLS_V1_2_2025,
+        ...(useDefaultCertificate ? {} : {
+          minimumProtocolVersion: props.minimumProtocolVersion ?? cloudfront.SecurityPolicyProtocol.TLS_V1_2_2025,
+        }),
         defaultBehavior: {
           ...props.defaultBehavior!,
           functionAssociations: this.mergeFunctionAssociations(
@@ -506,7 +517,7 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
         },
         additionalBehaviors: additionalBehaviors,
         domainNames: props.domainNames,
-        certificate: props.certificate!,
+        certificate: useDefaultCertificate ? undefined : props.certificate,
         webAclId: props.webAclId,
         defaultRootObject: props.defaultRootObject ?? 'index.html',
         errorResponses: props.enableErrorResponses ? [
@@ -514,6 +525,12 @@ export class CognitoCustomUiAuth<TRole extends string = string> extends construc
           { httpStatus: 404, responseHttpStatus: 200, responsePagePath: props.errorResponsePagePath ?? '/error.html', ttl: core.Duration.minutes(5) },
         ] : [],
       });
+      if (useDefaultCertificate) {
+        // CDK omits ViewerCertificate when no certificate is given. Say it outright so the
+        // template holds exactly what the CloudFront API reference asks for with no Aliases.
+        (this.distribution.node.defaultChild as cloudfront.CfnDistribution)
+          .addPropertyOverride('DistributionConfig.ViewerCertificate', { CloudFrontDefaultCertificate: true });
+      }
     }
   }
 
